@@ -1,14 +1,19 @@
 FROM python:3.10-slim
 
-# Reduce memory/thread usage on Render free tier
-ENV OMP_NUM_THREADS=1
-ENV MKL_NUM_THREADS=1
-ENV OPENBLAS_NUM_THREADS=1
-ENV PYTHONUNBUFFERED=1
+ENV OMP_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    PYTHONUNBUFFERED=1 \
+    PIPER_NUM_THREADS=1 \
+    VOICE_CACHE_SIZE=1 \
+    WHISPER_MODEL=tiny \
+    WHISPER_COMPUTE_TYPE=int8 \
+    OPENAI_PCM_SAMPLE_RATE=24000
 
-# espeak-ng is needed for phonemization
 RUN apt-get update && apt-get install -y --no-install-recommends \
     espeak-ng \
+    ffmpeg \
+    libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

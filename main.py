@@ -33,7 +33,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("piper-audio-api")
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 # ---------------------------------------------------------------------------
 # Optional imports: piper and faster-whisper
@@ -59,6 +59,7 @@ try:
     from faster_whisper import WhisperModel  # type: ignore
 except Exception:
     WhisperModel = None
+
 
 # ---------------------------------------------------------------------------
 # Environment / configuration
@@ -99,6 +100,12 @@ WHISPER_LANG_ALIASES = {
 }
 
 SKIP_MODEL_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".cache"}
+
+# Defaults for Piper synthesis params (can be overridden per request)
+DEFAULT_NOISE_SCALE = 0.667
+DEFAULT_NOISE_W = 0.8
+DEFAULT_VOLUME = 1.0
+
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -318,6 +325,125 @@ def _build_voice_info(voice_id: str, onnx_path: Path, config_path: Path, config:
     )
 
 
+def _make_synthesis_config(
+    length_scale: Optional[float],
+    volume: Optional[float],
+    noise_scale: Optional[float],
+    noise_w: Optional[float],
+    speaker_id: Optional[int],
+):
+    if _SynthesisConfig is None:
+        return None
+
+    base: Dict[str, Any] = {}
+    if length_scale is not None:
+        base["length_scale"] = float(length_scale)
+    if volume is not None:
+        base["volume"] = float(volume)
+    if noise_scale is not None:
+        base["noise_scale"] = float(noise_scale)
+    if speaker_id is not None:
+        base["speaker_id"] = int(speaker_id)
+
+    candidates: List[Dict[str, Any]] = []
+    if noise_w is not None:
+        c1 = dict(base)
+        c1["noise_w_scale"] = float(noise_w)
+        candidates.append(c1)
+        c2 = dict(base)
+        c2["noise_w"] = float(noise_w)
+        candidates.append(c2)
+        candidates.append(dict(base))
+    else:
+        candidates.append(dict(base))
+
+    for kwargs in candidates:
+        try:
+            return _SynthesisConfig(**kwargs)
+        except TypeError:
+            continue
+        except Exception:
+            continue
+
+    try:
+        return _SynthesisConfig(length_scale=float(length_scale) if length_scale else None)
+    except Exception:
+        return None
+
+
+def _legacy_synth_kwargs(
+    length_scale: Optional[float],
+    volume: Optional[float],
+    noise_scale: Optional[float],
+    noise_w: Optional[float],
+    speaker_id: Optional[int],
+):
+    base: Dict[str, Any] = {}
+    if length_scale is not None:
+        base["length_scale"] = float(length_scale)
+    if noise_scale is not None:
+        base["noise_scale"] = float(noise_scale)
+    if speaker_id is not None:
+        base["speaker_id"] = int(speaker_id)
+
+    variants: List[Dict[str, Any]] = []
+    if noise_w is not None:
+        v1 = dict(base)
+        v1["noise_w"] = float(noise_w)
+        variants.append(v1)
+        v2 = dict(base)
+        v2["noise_w_scale"] = float(noise_w)
+        variants.append(v2)
+    variants.append(dict(base))
+    variants.append({})
+    return variants
+
+
+def _synthesize_voice(
+    voice: Any,
+    text: str,
+    wav_file: wave.Wave_write,
+    length_scale: Optional[float],
+    volume: Optional[float],
+    noise_scale: Optional[float],
+    noise_w: Optional[float],
+    speaker_id: Optional[int] = None,
+) -> None:
+    errors: List[Exception] = []
+    cfg = _make_synthesis_config(length_scale, volume, noise_scale, noise_w, speaker_id)
+
+    if cfg is not None and hasattr(voice, "synthesize_wav"):
+        try:
+            voice.synthesize_wav(text, wav_file, syn_config=cfg)
+            return
+        except TypeError as exc:
+            errors.append(exc)
+
+    if hasattr(voice, "synthesize_wav"):
+        for kwargs in _legacy_synth_kwargs(length_scale, volume, noise_scale, noise_w, speaker_id):
+            try:
+                voice.synthesize_wav(text, wav_file, **kwargs)
+                return
+            except TypeError as exc:
+                errors.append(exc)
+
+    if hasattr(voice, "synthesize"):
+        for kwargs in _legacy_synth_kwargs(length_scale, volume, noise_scale, noise_w, speaker_id):
+            try:
+                voice.synthesize(text, wav_file, **kwargs)
+                return
+            except TypeError as exc:
+                errors.append(exc)
+        try:
+            voice.synthesize(text, wav_file)
+            return
+        except Exception as exc:
+            errors.append(exc)
+
+    logger.error("Piper synthesis failed with all known APIs: %s", errors)
+    raise APIError(500, "Piper synthesis failed.", code="synthesis_failed", error_type="server_error")
+
+
 class PiperVoiceManager:
     def __init__(self):
         self._lock = threading.RLock()
@@ -378,80 +504,24 @@ class PiperVoiceManager:
         text: str,
         *,
         speed: float = 1.0,
-        volume: float = 1.0,
+        volume: Optional[float] = None,
+        noise_scale: Optional[float] = None,
+        noise_w: Optional[float] = None,
         speaker_id: Optional[int] = None,
     ) -> bytes:
         voice = self.get_voice(info)
         speed = max(0.25, min(4.0, _safe_float(speed, 1.0)))
         length_scale = 1.0 / speed
-        volume = max(0.0, min(2.0, _safe_float(volume, 1.0)))
+        vol = DEFAULT_VOLUME if volume is None else max(0.0, min(2.0, _safe_float(volume, DEFAULT_VOLUME)))
+
+        ns = None if noise_scale is None else max(0.0, min(1.5, _safe_float(noise_scale, DEFAULT_NOISE_SCALE)))
+        nw = None if noise_w is None else max(0.0, min(1.5, _safe_float(noise_w, DEFAULT_NOISE_W)))
 
         with self._synth_lock:
             buf = io.BytesIO()
             with wave.open(buf, "wb") as wf:
-                _synthesize_voice(voice, text, wf, length_scale, volume, speaker_id)
+                _synthesize_voice(voice, text, wf, length_scale, vol, ns, nw, speaker_id)
             return buf.getvalue()
-
-
-def _make_synthesis_config(length_scale: float, volume: float, speaker_id: Optional[int]):
-    if _SynthesisConfig is None:
-        return None
-
-    kwargs: Dict[str, Any] = {"length_scale": float(length_scale)}
-    if volume is not None:
-        kwargs["volume"] = float(volume)
-    if speaker_id is not None:
-        kwargs["speaker_id"] = int(speaker_id)
-
-    try:
-        return _SynthesisConfig(**kwargs)
-    except Exception:
-        try:
-            return _SynthesisConfig(length_scale=float(length_scale))
-        except Exception:
-            return None
-
-
-def _synthesize_voice(
-    voice: Any,
-    text: str,
-    wav_file: wave.Wave_write,
-    length_scale: float,
-    volume: float,
-    speaker_id: Optional[int] = None,
-) -> None:
-    errors: List[Exception] = []
-    cfg = _make_synthesis_config(length_scale, volume, speaker_id)
-
-    if cfg is not None and hasattr(voice, "synthesize_wav"):
-        try:
-            voice.synthesize_wav(text, wav_file, syn_config=cfg)
-            return
-        except TypeError as exc:
-            errors.append(exc)
-
-    if hasattr(voice, "synthesize_wav"):
-        try:
-            voice.synthesize_wav(text, wav_file, length_scale=length_scale)
-            return
-        except TypeError as exc:
-            errors.append(exc)
-
-    if hasattr(voice, "synthesize"):
-        try:
-            voice.synthesize(text, wav_file, length_scale=length_scale)
-            return
-        except TypeError as exc:
-            errors.append(exc)
-
-        try:
-            voice.synthesize(text, wav_file)
-            return
-        except Exception as exc:
-            errors.append(exc)
-
-    logger.error("Piper synthesis failed with all known APIs: %s", errors)
-    raise APIError(500, "Piper synthesis failed.", code="synthesis_failed", error_type="server_error")
 
 
 class VoiceRegistry:
@@ -614,6 +684,7 @@ class VoiceRegistry:
 VOICES = VoiceRegistry()
 VOICES.scan()
 
+
 # ---------------------------------------------------------------------------
 # Whisper / ASR
 # ---------------------------------------------------------------------------
@@ -660,6 +731,7 @@ class ASRManager:
 
 
 ASR = ASRManager()
+
 
 # ---------------------------------------------------------------------------
 # Audio conversion
@@ -768,6 +840,7 @@ GOOGLE_ENCODING_TO_FORMAT = {
     "PCM": "pcm",
 }
 
+
 # ---------------------------------------------------------------------------
 # Pydantic models
 # ---------------------------------------------------------------------------
@@ -779,6 +852,24 @@ class OpenAISpeechRequest(BaseModel):
     response_format: Optional[str] = "mp3"
     speed: Optional[float] = 1.0
     stream_format: Optional[str] = "audio"
+    # Piper-specific extensions (optional, ignored by OpenAI clients)
+    volume: Optional[float] = 1.0
+    noise_scale: Optional[float] = None
+    noise_w: Optional[float] = None
+    speaker_id: Optional[int] = None
+
+
+class SimpleTTSRequest(BaseModel):
+    text: str
+    model: Optional[str] = "tts-1"
+    voice: Optional[str] = "zani"
+    response_format: Optional[str] = "wav"
+    speed: Optional[float] = 1.0
+    volume: Optional[float] = 1.0
+    noise_scale: Optional[float] = None
+    noise_w: Optional[float] = None
+    speaker_id: Optional[int] = None
+    instructions: Optional[str] = None
 
 
 class GoogleSynthesisInput(BaseModel):
@@ -827,6 +918,7 @@ def _openai_voice_object(info: VoiceInfo) -> Dict[str, Any]:
         "gender": info.gender.lower(),
         "sample_rate": info.sample_rate,
         "quality": info.quality,
+        "num_speakers": info.num_speakers,
         "preview_url": None,
     }
 
@@ -1021,7 +1113,7 @@ async def generic_error_handler(request: Request, exc: Exception):
 # ---------------------------------------------------------------------------
 # Service info / health
 # ---------------------------------------------------------------------------
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def root():
     return {
         "service": "piper-compatible-audio-api",
@@ -1033,12 +1125,13 @@ async def root():
             "openai_voices": ["/v1/audio/voices", "/v1/audio/voices/{voice_id}"],
             "google_tts": ["/v1/text:synthesize", "/text:synthesize"],
             "google_voices": ["/v1/voices", "/voices"],
+            "simple_tts": ["/synthesize"],
             "health": ["/health", "/v1/health"],
         },
     }
 
 
-app.add_api_route("/v1", root, methods=["GET"], include_in_schema=False)
+app.add_api_route("/v1", root, methods=["GET", "HEAD"], include_in_schema=False)
 
 
 @app.get("/health")
@@ -1061,7 +1154,7 @@ async def health():
     }
 
 
-app.add_api_route("/v1/health", health, methods=["GET"], include_in_schema=False)
+app.add_api_route("/v1/health", health, methods=["GET", "HEAD"], include_in_schema=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1145,6 +1238,23 @@ async def _openai_speech(req: OpenAISpeechRequest) -> Response:
             code="invalid_speed",
         )
 
+    volume = _safe_float(req.volume, DEFAULT_VOLUME) if req.volume is not None else DEFAULT_VOLUME
+    volume = max(0.0, min(2.0, volume))
+
+    noise_scale = None
+    if req.noise_scale is not None:
+        noise_scale = max(0.0, min(1.5, _safe_float(req.noise_scale, DEFAULT_NOISE_SCALE)))
+
+    noise_w = None
+    if req.noise_w is not None:
+        noise_w = max(0.0, min(1.5, _safe_float(req.noise_w, DEFAULT_NOISE_W)))
+
+    speaker_id = req.speaker_id
+    if speaker_id is not None:
+        speaker_id = int(speaker_id)
+        if speaker_id < 0:
+            speaker_id = None
+
     fmt = str(req.response_format or "mp3").strip().lower()
     if fmt not in {"mp3", "opus", "aac", "flac", "wav", "pcm"}:
         raise APIError(
@@ -1168,7 +1278,10 @@ async def _openai_speech(req: OpenAISpeechRequest) -> Response:
         voice_info,
         text,
         speed=speed,
-        volume=1.0,
+        volume=volume,
+        noise_scale=noise_scale,
+        noise_w=noise_w,
+        speaker_id=speaker_id,
     )
 
     sample_rate: Optional[int] = None
@@ -1220,6 +1333,28 @@ app.add_api_route(
     include_in_schema=False,
     dependencies=[Depends(verify_api_key)],
 )
+
+
+# ---------------------------------------------------------------------------
+# Simple /synthesize shim
+# ---------------------------------------------------------------------------
+@app.post("/synthesize", dependencies=[Depends(verify_api_key)])
+async def simple_synthesize(req: SimpleTTSRequest):
+    return await _openai_speech(
+        OpenAISpeechRequest(
+            model=req.model or "tts-1",
+            input=req.text,
+            voice=req.voice or "zani",
+            response_format=req.response_format or "wav",
+            speed=req.speed if req.speed is not None else 1.0,
+            volume=req.volume if req.volume is not None else 1.0,
+            noise_scale=req.noise_scale,
+            noise_w=req.noise_w,
+            speaker_id=req.speaker_id,
+            stream_format="audio",
+            instructions=req.instructions,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------

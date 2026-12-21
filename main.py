@@ -1,6 +1,8 @@
 import asyncio
 import base64
+import gc
 import html
+import importlib.util
 import io
 import json
 import logging
@@ -33,10 +35,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger("piper-audio-api")
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 
 # ---------------------------------------------------------------------------
-# Optional imports: piper and faster-whisper
+# Optional imports: piper and faster-whisper (Whisper is lazy-imported)
 # ---------------------------------------------------------------------------
 _PiperVoice = None
 _SynthesisConfig = None
@@ -55,10 +57,8 @@ except Exception:
 
 PIPER_AVAILABLE = _PiperVoice is not None
 
-try:
-    from faster_whisper import WhisperModel  # type: ignore
-except Exception:
-    WhisperModel = None
+_HAS_FASTER_WHISPER = importlib.util.find_spec("faster_whisper") is not None
+WhisperModel = None  # imported lazily only if ASR is enabled and used
 
 
 # ---------------------------------------------------------------------------
@@ -71,6 +71,11 @@ def _env_int(name: str, default: int) -> int:
         return int(default)
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "1" if default else "0").strip().lower()
+    return raw not in {"0", "false", "no", "off", ""}
+
+
 API_KEY = os.getenv("API_KEY", "").strip()
 MAX_INPUT_CHARS = _env_int("MAX_INPUT_CHARS", 4096)
 GOOGLE_MAX_INPUT_CHARS = _env_int("GOOGLE_MAX_INPUT_CHARS", 5000)
@@ -78,18 +83,21 @@ MAX_UPLOAD_BYTES = _env_int("MAX_UPLOAD_BYTES", 25 * 1024 * 1024)
 OPENAI_PCM_SAMPLE_RATE = _env_int("OPENAI_PCM_SAMPLE_RATE", 24000)
 OPENAI_WAV_SAMPLE_RATE = _env_int("OPENAI_WAV_SAMPLE_RATE", 0)
 DEFAULT_VOICE = os.getenv("DEFAULT_VOICE", "").strip()
+TTS_MODEL = os.getenv("TTS_MODEL", "tiny").strip() or "tiny"
 FFMPEG_BIN = os.getenv("FFMPEG_BIN", "ffmpeg")
 FFMPEG_AVAILABLE = shutil.which(FFMPEG_BIN) is not None
 
-ENABLE_ASR = os.getenv("ENABLE_ASR", "1").strip().lower() not in {"0", "false", "no", "off"}
-ASR_AVAILABLE = WhisperModel is not None and ENABLE_ASR
+ENABLE_ASR = _env_bool("ENABLE_ASR", False)
+ASR_AVAILABLE = _HAS_FASTER_WHISPER and ENABLE_ASR
+ASR_IDLE_UNLOAD_SECONDS = _env_int("ASR_IDLE_UNLOAD_SECONDS", 60)
+PIPER_IDLE_UNLOAD_SECONDS = _env_int("PIPER_IDLE_UNLOAD_SECONDS", 0)
 
 OPENAI_VOICE_ALIASES = {
     "alloy", "ash", "ballad", "coral", "echo", "fable", "onyx",
     "nova", "sage", "shimmer", "verse", "marin", "cedar",
 }
 
-TTS_MODEL_IDS = ["tts-1", "tts-1-hd", "gpt-4o-mini-tts", "piper-tts"]
+TTS_MODEL_IDS = ["tts-1", "tts-1-hd", "gpt-4o-mini-tts", "piper-tts", "tiny"]
 ASR_MODEL_IDS = ["whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"]
 
 WHISPER_LANG_ALIASES = {
@@ -101,7 +109,6 @@ WHISPER_LANG_ALIASES = {
 
 SKIP_MODEL_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".cache"}
 
-# Defaults for Piper synthesis params (can be overridden per request)
 DEFAULT_NOISE_SCALE = 0.667
 DEFAULT_NOISE_W = 0.8
 DEFAULT_VOLUME = 1.0
@@ -450,10 +457,27 @@ class PiperVoiceManager:
         self._cache: "OrderedDict[str, Any]" = OrderedDict()
         self._max_cache = max(1, _env_int("VOICE_CACHE_SIZE", 1))
         self._synth_lock = threading.Lock()
+        self._last_used = time.time()
+
+        if PIPER_IDLE_UNLOAD_SECONDS > 0:
+            t = threading.Thread(target=self._watchdog, daemon=True)
+            t.start()
+
+    def _watchdog(self):
+        while True:
+            time.sleep(10)
+            if PIPER_IDLE_UNLOAD_SECONDS <= 0:
+                continue
+            with self._lock:
+                if self._cache and (time.time() - self._last_used) > PIPER_IDLE_UNLOAD_SECONDS:
+                    logger.info("Unloading idle Piper voice cache to free memory")
+                    self._cache.clear()
+                    gc.collect()
 
     def clear(self):
         with self._lock:
             self._cache.clear()
+            gc.collect()
 
     def get_voice(self, info: VoiceInfo):
         if not PIPER_AVAILABLE or _PiperVoice is None:
@@ -465,10 +489,17 @@ class PiperVoiceManager:
             )
 
         with self._lock:
+            self._last_used = time.time()
             voice = self._cache.get(info.id)
             if voice is not None:
                 self._cache.move_to_end(info.id)
                 return voice
+
+            # If ASR model is loaded and memory is tight, unload it before loading Piper
+            try:
+                ASR.unload_if_loaded()
+            except Exception:
+                pass
 
             logger.info("Loading Piper voice %s from %s", info.id, info.path)
             try:
@@ -495,6 +526,7 @@ class PiperVoiceManager:
             while len(self._cache) > self._max_cache:
                 old_id, _old_voice = self._cache.popitem(last=False)
                 logger.info("Evicting cached Piper voice %s", old_id)
+            gc.collect()
 
             return voice
 
@@ -518,6 +550,7 @@ class PiperVoiceManager:
         nw = None if noise_w is None else max(0.0, min(1.5, _safe_float(noise_w, DEFAULT_NOISE_W)))
 
         with self._synth_lock:
+            self._last_used = time.time()
             buf = io.BytesIO()
             with wave.open(buf, "wb") as wf:
                 _synthesize_voice(voice, text, wf, length_scale, vol, ns, nw, speaker_id)
@@ -686,16 +719,38 @@ VOICES.scan()
 
 
 # ---------------------------------------------------------------------------
-# Whisper / ASR
+# Whisper / ASR (lazy import + idle unload)
 # ---------------------------------------------------------------------------
 class ASRManager:
     def __init__(self):
         self._model = None
         self._lock = threading.Lock()
+        self._last_used = 0.0
+
+        t = threading.Thread(target=self._watchdog, daemon=True)
+        t.start()
+
+    def _watchdog(self):
+        while True:
+            time.sleep(5)
+            if ASR_IDLE_UNLOAD_SECONDS <= 0:
+                continue
+            with self._lock:
+                if self._model is not None and (time.time() - self._last_used) > ASR_IDLE_UNLOAD_SECONDS:
+                    logger.info("Unloading idle Whisper model to free memory")
+                    self._model = None
+                    gc.collect()
+
+    def unload_if_loaded(self):
+        with self._lock:
+            if self._model is not None:
+                logger.info("Unloading Whisper model to make room for Piper")
+                self._model = None
+                gc.collect()
 
     def get(self):
         if not ASR_AVAILABLE:
-            if WhisperModel is None:
+            if not _HAS_FASTER_WHISPER:
                 raise APIError(
                     501,
                     "Transcription is not available: install faster-whisper.",
@@ -710,7 +765,14 @@ class ASRManager:
             )
 
         with self._lock:
+            self._last_used = time.time()
             if self._model is None:
+                # Lazy import so Whisper/faster-whisper code is never loaded if ASR is unused
+                global WhisperModel
+                if WhisperModel is None:
+                    from faster_whisper import WhisperModel as _WM  # type: ignore
+                    WhisperModel = _WM
+
                 model_path = os.getenv("WHISPER_MODEL_PATH", "").strip()
                 source = model_path if model_path else os.getenv("WHISPER_MODEL", "tiny").strip()
                 device = os.getenv("WHISPER_DEVICE", "cpu").strip() or "cpu"
@@ -734,7 +796,7 @@ ASR = ASRManager()
 
 
 # ---------------------------------------------------------------------------
-# Audio conversion
+# Audio conversion (temp-file based to avoid pipe memory duplication)
 # ---------------------------------------------------------------------------
 def _ffmpeg_convert(wav_bytes: bytes, args: List[str], sample_rate: Optional[int] = None) -> bytes:
     if not FFMPEG_AVAILABLE:
@@ -745,39 +807,64 @@ def _ffmpeg_convert(wav_bytes: bytes, args: List[str], sample_rate: Optional[int
             error_type="server_error",
         )
 
-    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-f", "wav", "-i", "pipe:0"]
-    if sample_rate:
-        cmd += ["-ar", str(int(sample_rate))]
-    cmd += args
-    cmd += ["pipe:1"]
-
+    in_path = None
+    out_path = None
     try:
-        proc = subprocess.run(
-            cmd,
-            input=wav_bytes,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=120,
-        )
-    except subprocess.TimeoutExpired:
-        raise APIError(
-            500,
-            "Audio conversion timed out.",
-            code="audio_conversion_timeout",
-            error_type="server_error",
-        )
+        with tempfile.NamedTemporaryFile(prefix="piper_in_", suffix=".wav", delete=False) as fin:
+            fin.write(wav_bytes)
+            in_path = fin.name
 
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", "replace")[-1000:]
-        logger.error("ffmpeg failed (%s): %s", proc.returncode, err)
-        raise APIError(
-            500,
-            "Audio conversion failed.",
-            code="audio_conversion_failed",
-            error_type="server_error",
-        )
+        with tempfile.NamedTemporaryFile(prefix="piper_out_", suffix=".bin", delete=False) as fout:
+            out_path = fout.name
 
-    return proc.stdout
+        cmd = [
+            FFMPEG_BIN,
+            "-hide_banner",
+            "-loglevel", "error",
+            "-nostdin",
+            "-threads", "1",
+            "-f", "wav",
+            "-i", in_path,
+        ]
+        if sample_rate:
+            cmd += ["-ar", str(int(sample_rate))]
+        cmd += list(args)
+        cmd += ["-threads", "1", out_path]
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            raise APIError(
+                500,
+                "Audio conversion timed out.",
+                code="audio_conversion_timeout",
+                error_type="server_error",
+            )
+
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", "replace")[-1000:]
+            logger.error("ffmpeg failed (%s): %s", proc.returncode, err)
+            raise APIError(
+                500,
+                "Audio conversion failed.",
+                code="audio_conversion_failed",
+                error_type="server_error",
+            )
+
+        with open(out_path, "rb") as f:
+            return f.read()
+    finally:
+        for p in (in_path, out_path):
+            try:
+                if p and os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
 
 
 def _wav_to_pcm(wav_bytes: bytes) -> bytes:
@@ -852,7 +939,6 @@ class OpenAISpeechRequest(BaseModel):
     response_format: Optional[str] = "mp3"
     speed: Optional[float] = 1.0
     stream_format: Optional[str] = "audio"
-    # Piper-specific extensions (optional, ignored by OpenAI clients)
     volume: Optional[float] = 1.0
     noise_scale: Optional[float] = None
     noise_w: Optional[float] = None
@@ -1118,6 +1204,7 @@ async def root():
     return {
         "service": "piper-compatible-audio-api",
         "version": APP_VERSION,
+        "model": TTS_MODEL,
         "endpoints": {
             "openai_speech": ["/v1/audio/speech", "/audio/speech"],
             "openai_transcriptions": ["/v1/audio/transcriptions", "/audio/transcriptions"],
@@ -1140,15 +1227,22 @@ async def health():
         "status": "ok",
         "service": "piper-compatible-audio-api",
         "version": APP_VERSION,
+        "model": TTS_MODEL,
+        "tts": {
+            "available": PIPER_AVAILABLE,
+            "model": TTS_MODEL,
+        },
         "piper": {
             "available": PIPER_AVAILABLE,
             "voices": len(VOICES.voices),
             "default_voice": VOICES.default_id,
             "ffmpeg": FFMPEG_AVAILABLE,
+            "model": TTS_MODEL,
         },
         "asr": {
             "available": ASR_AVAILABLE,
-            "model": os.getenv("WHISPER_MODEL", "tiny") if ASR_AVAILABLE else None,
+            "enabled": ENABLE_ASR,
+            "model": (os.getenv("WHISPER_MODEL", "tiny") if ASR_AVAILABLE else None),
         },
         "auth_required": bool(API_KEY),
     }
@@ -1227,6 +1321,7 @@ async def _openai_speech(req: OpenAISpeechRequest) -> Response:
             code="input_too_long",
         )
 
+    # Any model string is accepted (tts-1, tiny, piper-tts, ...)
     voice_info = VOICES.resolve(req.voice)
 
     speed = _safe_float(req.speed, 1.0)
@@ -1290,6 +1385,7 @@ async def _openai_speech(req: OpenAISpeechRequest) -> Response:
     elif fmt == "wav" and OPENAI_WAV_SAMPLE_RATE > 0:
         sample_rate = OPENAI_WAV_SAMPLE_RATE
 
+    # Fast path: WAV without resampling returns directly without ffmpeg
     audio_bytes, media_type, ext = convert_audio(wav_bytes, fmt, sample_rate=sample_rate)
 
     if stream_format == "sse":
@@ -1342,7 +1438,7 @@ app.add_api_route(
 async def simple_synthesize(req: SimpleTTSRequest):
     return await _openai_speech(
         OpenAISpeechRequest(
-            model=req.model or "tts-1",
+            model=req.model or TTS_MODEL,
             input=req.text,
             voice=req.voice or "zani",
             response_format=req.response_format or "wav",
